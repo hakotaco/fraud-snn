@@ -1,0 +1,462 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+from typing import NamedTuple
+
+THIS_DIR = Path(__file__).resolve().parent
+SRC_DIR = THIS_DIR.parent.parent.parent.parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.append(str(SRC_DIR))
+
+import torch
+
+from profiling import PerformanceTracker
+from training.snn.direct.common import DirectInputSNNTrainer, build_loader, configure_cpu_runtime, configure_cuda_runtime, label_distribution, load_dense_split, maybe_cache_train_valid_on_device, resolve_device, set_seed
+from training.snn.direct.train_config import DEFAULT_CONFIG_PATH, load_config
+from training.snn.net import FraudSNNMLP
+
+
+class EarlyStoppingState(NamedTuple):
+    best_value: float
+    best_epoch: int
+    bad_epochs: int
+    stopped: bool
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Train SNN on dense tabular features with repeated direct input."
+    )
+    parser.add_argument(
+        "--config",
+        default=str(DEFAULT_CONFIG_PATH),
+        help="Path to direct-input SNN training config JSON.",
+    )
+    parser.add_argument(
+        "--disable-performance-logging",
+        action="store_true",
+        help="Disable runtime performance sampling/logging.",
+    )
+    parser.add_argument(
+        "--perf-sampling-interval-seconds",
+        type=float,
+        default=1.0,
+        help="Sampling interval for runtime performance metrics.",
+    )
+    parser.add_argument(
+        "--device",
+        default="cuda",
+        help=(
+            "Training device: 'cuda', 'cuda:N', or 'cpu'. "
+            "Default is 'cuda' and falls back to CPU if CUDA is unavailable."
+        ),
+    )
+    return parser.parse_args()
+
+
+def _update_early_stopping(
+    *,
+    enabled: bool,
+    metric_name: str,
+    metric_value: float,
+    epoch: int,
+    best_value: float,
+    best_epoch: int,
+    bad_epochs: int,
+    patience: int,
+    min_delta: float,
+) -> EarlyStoppingState:
+    if not enabled:
+        return EarlyStoppingState(best_value, best_epoch, bad_epochs, False)
+
+    if metric_name != "pr_auc":
+        raise ValueError(f"Unsupported early stopping metric: {metric_name}")
+
+    improved = metric_value > (best_value + min_delta)
+    if improved:
+        return EarlyStoppingState(metric_value, epoch, 0, False)
+
+    next_bad_epochs = bad_epochs + 1
+    stopped = next_bad_epochs >= patience if patience > 0 else True
+    return EarlyStoppingState(
+        best_value=best_value,
+        best_epoch=best_epoch,
+        bad_epochs=next_bad_epochs,
+        stopped=stopped,
+    )
+
+
+def _create_run_output_dir(output_root: Path) -> tuple[str, Path]:
+    run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_output_dir = output_root / run_id
+    suffix = 1
+    while run_output_dir.exists():
+        run_output_dir = output_root / f"{run_id}_{suffix}"
+        suffix += 1
+    run_output_dir.mkdir(parents=True, exist_ok=False)
+    return run_output_dir.name, run_output_dir
+
+
+def _format_metric_for_path(metric_value: float) -> str:
+    if not _is_finite_metric(metric_value):
+        return "na"
+    formatted = f"{metric_value:.6f}".rstrip("0").rstrip(".")
+    return formatted if formatted else "0"
+
+
+def _is_finite_metric(metric_value: float) -> bool:
+    return (
+        metric_value != float("inf")
+        and metric_value != float("-inf")
+        and metric_value == metric_value
+    )
+
+
+def _finalize_run_output_dir(
+    output_root: Path,
+    run_output_dir: Path,
+    metric_value: float,
+) -> Path:
+    metric_suffix = _format_metric_for_path(metric_value)
+    base_name = f"{run_output_dir.name}_{metric_suffix}"
+    final_output_dir = output_root / base_name
+    suffix = 1
+    while final_output_dir.exists():
+        final_output_dir = output_root / f"{base_name}_{suffix}"
+        suffix += 1
+    run_output_dir.rename(final_output_dir)
+    return final_output_dir
+
+
+def main() -> None:
+    args = parse_args()
+    cfg = load_config(Path(args.config))
+    performance_tracker = PerformanceTracker(
+        sample_interval_seconds=args.perf_sampling_interval_seconds,
+        enable_gpu_sampling=True,
+    )
+    if args.disable_performance_logging:
+        print("Performance logging: disabled")
+    else:
+        performance_tracker.start()
+        print(
+            "Performance logging: enabled "
+            f"(sampling every {args.perf_sampling_interval_seconds:.2f}s)"
+        )
+
+    set_seed(cfg.seed)
+    cpu_threads, data_workers = configure_cpu_runtime(
+        cpu_num_threads=cfg.cpu_num_threads,
+        cpu_reserve_cores=cfg.cpu_reserve_cores,
+        num_workers=cfg.num_workers,
+    )
+
+    train_csv = Path(cfg.train_csv)
+    valid_csv = Path(cfg.validation_csv)
+    output_root = Path(cfg.output_dir)
+    output_root.mkdir(parents=True, exist_ok=True)
+    run_id, output_dir = _create_run_output_dir(output_root)
+    print(f"Run output directory: {output_dir}")
+
+    train_split = load_dense_split(
+        csv_path=train_csv,
+        metadata_json_path=Path(cfg.train_metadata_json),
+        target_column=cfg.target_column,
+        sample_weight_column=cfg.sample_weight_column,
+    )
+    valid_split = load_dense_split(
+        csv_path=valid_csv,
+        metadata_json_path=Path(cfg.validation_metadata_json),
+        target_column=cfg.target_column,
+        sample_weight_column=cfg.sample_weight_column,
+    )
+    if train_split.feature_names != valid_split.feature_names:
+        raise ValueError(
+            "Train/validation encoded_feature_names mismatch between metadata files."
+        )
+
+    input_size = int(train_split.features.shape[1])
+    device = resolve_device(args.device)
+    if device.type == "cuda":
+        configure_cuda_runtime(device)
+        gpu_name = torch.cuda.get_device_name(device)
+        print(f"Using CUDA device: {device} ({gpu_name})")
+    else:
+        print("Using CPU device")
+
+    (
+        train_features,
+        train_labels,
+        valid_features,
+        valid_labels,
+        dataset_cached_on_device,
+    ) = maybe_cache_train_valid_on_device(
+        train_features=train_split.features,
+        train_labels=train_split.labels,
+        valid_features=valid_split.features,
+        valid_labels=valid_split.labels,
+        device=device,
+    )
+
+    class_weights = torch.tensor(cfg.class_weights, dtype=torch.float32)
+    if class_weights.numel() != 2:
+        raise ValueError(
+            f"class_weights must have length 2 for binary classification, got {cfg.class_weights}"
+        )
+
+    model = FraudSNNMLP(
+        input_size=input_size,
+        hidden_size_1=cfg.hidden_size_1,
+        hidden_size_2=cfg.hidden_size_2,
+        num_classes=2,
+        beta=cfg.beta,
+    )
+    trainer = DirectInputSNNTrainer(
+        model=model,
+        device=device,
+        learning_rate=cfg.learning_rate,
+        weight_decay=cfg.weight_decay,
+        class_weights=class_weights,
+        num_steps=cfg.timesteps,
+    )
+
+    _, _, train_pos_rate = label_distribution(train_labels)
+    _, _, valid_pos_rate = label_distribution(valid_labels)
+    print(f"Loaded config: {args.config}")
+    print(
+        f"CPU runtime: torch_threads={cpu_threads} dataloader_workers={data_workers} "
+        f"(reserve_cores={cfg.cpu_reserve_cores})"
+    )
+    print(
+        f"Class weights [0,1]: {cfg.class_weights} | "
+        f"Timesteps={cfg.timesteps} | "
+        f"Train pos_rate={train_pos_rate:.4%} | Valid pos_rate={valid_pos_rate:.4%}"
+    )
+    print(f"Feature count: {input_size}")
+
+    train_loader_result = build_loader(
+        features_bf=train_features,
+        labels=train_labels,
+        batch_size=cfg.batch_size,
+        shuffle=True,
+        num_workers=data_workers,
+        device=device,
+    )
+    valid_loader_result = build_loader(
+        features_bf=valid_features,
+        labels=valid_labels,
+        batch_size=cfg.batch_size,
+        shuffle=False,
+        num_workers=data_workers,
+        device=device,
+    )
+    train_loader = train_loader_result.loader
+    valid_loader = valid_loader_result.loader
+
+    if device.type == "cuda":
+        loader_mode = (
+            "gpu-resident dataset"
+            if (
+                dataset_cached_on_device
+                and train_loader_result.dataset_on_device
+                and valid_loader_result.dataset_on_device
+            )
+            else "cpu dataset + pinned-memory copies"
+        )
+        print(
+            "CUDA pipeline: "
+            f"{loader_mode} | batch_size={cfg.batch_size} "
+            f"| train_workers={train_loader.num_workers} valid_workers={valid_loader.num_workers}"
+        )
+
+    history: list[dict[str, float | int]] = []
+    best_val_pr_auc = float("-inf")
+    best_val_loss_at_best_pr = float("inf")
+    best_path = output_dir / "best_model.pt"
+    early_stop_best_metric = float("-inf")
+    early_stop_best_epoch = 0
+    early_stop_bad_epochs = 0
+    stopped_early = False
+    stopped_epoch: int | None = None
+
+    if cfg.early_stopping_enabled:
+        print(
+            "Early stopping: enabled "
+            f"(metric={cfg.early_stopping_metric}, patience={cfg.early_stopping_patience}, "
+            f"min_delta={cfg.early_stopping_min_delta})"
+        )
+    else:
+        print("Early stopping: disabled")
+
+    start = time.time()
+    if not args.disable_performance_logging:
+        performance_tracker.mark_phase_start("train_loop")
+    for epoch in range(1, cfg.epochs + 1):
+        train_stats = trainer.train_epoch_with_metrics(train_loader)
+        val_stats = trainer.evaluate_detailed(valid_loader)
+
+        row = {
+            "epoch": epoch,
+            "train_loss": train_stats.loss,
+            "train_pr_auc": train_stats.pr_auc,
+            "train_recall": train_stats.recall,
+            "train_false_positive_rate": train_stats.false_positive_rate,
+            "val_loss": val_stats.loss,
+            "val_pr_auc": val_stats.pr_auc,
+            "val_recall": val_stats.recall,
+            "val_false_positive_rate": val_stats.false_positive_rate,
+        }
+        history.append(row)
+
+        is_better_pr = val_stats.pr_auc > best_val_pr_auc
+        tie_breaker_loss = (
+            abs(val_stats.pr_auc - best_val_pr_auc) < 1e-12
+            and val_stats.loss < best_val_loss_at_best_pr
+        )
+        if is_better_pr or tie_breaker_loss:
+            best_val_pr_auc = val_stats.pr_auc
+            best_val_loss_at_best_pr = val_stats.loss
+            torch.save(
+                {
+                    "model_state_dict": model.state_dict(),
+                    "input_size": input_size,
+                    "hidden_size_1": cfg.hidden_size_1,
+                    "hidden_size_2": cfg.hidden_size_2,
+                    "beta": cfg.beta,
+                    "class_weights": cfg.class_weights,
+                    "epoch": epoch,
+                    "val_pr_auc": val_stats.pr_auc,
+                    "val_loss": val_stats.loss,
+                    "input_mode": "dense_repeated",
+                    "timesteps": cfg.timesteps,
+                    "target_column": cfg.target_column,
+                    "sample_weight_column": cfg.sample_weight_column,
+                },
+                best_path,
+            )
+
+        early_stopping_state = _update_early_stopping(
+            enabled=cfg.early_stopping_enabled,
+            metric_name=cfg.early_stopping_metric,
+            metric_value=val_stats.pr_auc,
+            epoch=epoch,
+            best_value=early_stop_best_metric,
+            best_epoch=early_stop_best_epoch,
+            bad_epochs=early_stop_bad_epochs,
+            patience=cfg.early_stopping_patience,
+            min_delta=cfg.early_stopping_min_delta,
+        )
+        early_stop_best_metric = early_stopping_state.best_value
+        early_stop_best_epoch = early_stopping_state.best_epoch
+        early_stop_bad_epochs = early_stopping_state.bad_epochs
+
+        print(
+            f"Epoch {epoch:03d}/{cfg.epochs} | "
+            f"train_loss={train_stats.loss:.5f} train_pr_auc={train_stats.pr_auc:.4f} "
+            f"train_recall={train_stats.recall:.4f} "
+            f"train_fpr={train_stats.false_positive_rate:.4f} | "
+            f"val_loss={val_stats.loss:.5f} val_pr_auc={val_stats.pr_auc:.4f} "
+            f"val_recall={val_stats.recall:.4f} "
+            f"val_fpr={val_stats.false_positive_rate:.4f}"
+        )
+
+        if cfg.early_stopping_enabled:
+            print(
+                "Early stopping status: "
+                f"best_{cfg.early_stopping_metric}={early_stop_best_metric:.4f} "
+                f"at epoch {early_stop_best_epoch} | bad_epochs={early_stop_bad_epochs}/"
+                f"{cfg.early_stopping_patience}"
+            )
+            if early_stopping_state.stopped:
+                stopped_early = True
+                stopped_epoch = epoch
+                print(
+                    "Early stopping triggered: "
+                    f"validation {cfg.early_stopping_metric} did not improve by more than "
+                    f"{cfg.early_stopping_min_delta} for {cfg.early_stopping_patience} epoch(s)."
+                )
+                break
+    if not args.disable_performance_logging:
+        performance_tracker.mark_phase_end("train_loop")
+
+    elapsed_s = time.time() - start
+    last = history[-1] if history else {}
+    performance_path = output_dir / "performance.json"
+    if not args.disable_performance_logging:
+        performance_tracker.stop()
+        performance_summary = performance_tracker.to_summary()
+        performance_path.write_text(
+            json.dumps(performance_summary, indent=2), encoding="utf-8"
+        )
+        gpu_util_avg = performance_summary["gpu_util_percent"]["avg"]
+        gpu_util_avg_str = "n/a" if gpu_util_avg is None else f"{gpu_util_avg:.2f}%"
+        print(
+            "Performance summary: "
+            f"total_wall_clock={performance_summary['wall_clock_seconds']['total_run']:.2f}s "
+            f"train_loop={performance_summary['wall_clock_seconds']['phases'].get('train_loop', 0.0):.2f}s "
+            f"cpu_total_avg={(performance_summary['cpu_percent_total']['avg'] or 0.0):.2f}% "
+            f"gpu_util_avg={gpu_util_avg_str}"
+        )
+
+    summary = {
+        "run_id": run_id,
+        "train_split": train_split.split_name,
+        "validation_split": valid_split.split_name,
+        "device": str(device),
+        "input_size": input_size,
+        "timesteps": cfg.timesteps,
+        "best_val_pr_auc": best_val_pr_auc,
+        "best_val_loss_at_best_pr_auc": best_val_loss_at_best_pr,
+        "stopped_early": stopped_early,
+        "stopped_epoch": stopped_epoch,
+        "early_stopping": {
+            "enabled": cfg.early_stopping_enabled,
+            "metric": cfg.early_stopping_metric,
+            "patience": cfg.early_stopping_patience,
+            "min_delta": cfg.early_stopping_min_delta,
+            "best_metric": (
+                early_stop_best_metric if cfg.early_stopping_enabled else None
+            ),
+            "best_epoch": early_stop_best_epoch if cfg.early_stopping_enabled else None,
+        },
+        "elapsed_seconds": elapsed_s,
+        "last_epoch": last,
+        "config": asdict(cfg),
+        "performance_file": None,
+    }
+
+    (output_dir / "metrics_history.json").write_text(
+        json.dumps(history, indent=2), encoding="utf-8"
+    )
+    output_dir = _finalize_run_output_dir(
+        output_root=output_root,
+        run_output_dir=output_dir,
+        metric_value=best_val_pr_auc,
+    )
+    best_path = output_dir / "best_model.pt"
+    performance_path = output_dir / "performance.json"
+    summary["output_dir"] = str(output_dir)
+    summary["performance_file"] = (
+        str(performance_path) if not args.disable_performance_logging else None
+    )
+    (output_dir / "summary.json").write_text(
+        json.dumps(summary, indent=2), encoding="utf-8"
+    )
+
+    print("=== Training complete ===")
+    print(f"Run dir:    {output_dir}")
+    print(f"Best model: {best_path}")
+    print(f"History:    {output_dir / 'metrics_history.json'}")
+    print(f"Summary:    {output_dir / 'summary.json'}")
+    if not args.disable_performance_logging:
+        print(f"Performance:{performance_path}")
+
+
+if __name__ == "__main__":
+    main()

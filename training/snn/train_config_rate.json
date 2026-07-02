@@ -1,0 +1,21 @@
+{
+  "train_data": "data/snn/rate/train",
+  "validation_data": "data/snn/rate/valid",
+  "output_dir": "artifacts/snn/rate",
+  "epochs": 100,
+  "batch_size": 1024,
+  "learning_rate": 0.0007,
+  "weight_decay": 0.001,
+  "hidden_size_1": 128,
+  "hidden_size_2": 64,
+  "beta": 0.95,
+  "num_workers": 4,
+  "cpu_num_threads": 0,
+  "cpu_reserve_cores": 2,
+  "seed": 42,
+  "early_stopping_enabled": true,
+  "early_stopping_metric": "pr_auc",
+  "early_stopping_patience": 7,
+  "early_stopping_min_delta": 0.0005,
+  "class_weights": [1.0, 1.0]
+}
